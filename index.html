@@ -1207,7 +1207,7 @@ function drawBackup(){
   $('#bkState').textContent=who?'OneDrive: signed in as '+who:'OneDrive: not signed in';
   $('#bkSignin').hidden=!!who; $('#bkSignin').disabled=bkBusy;
   const can=!bkBusy&&sbOk()&&dbRev>0;
-  $('#bkNow').disabled=!can||!who; $('#bkImport').disabled=!can; $('#bkCheck').disabled=!can;
+  $('#bkNow').disabled=!can||!who; $('#bkImport').disabled=!can; $('#bkCheck').disabled=!can; $('#bkOld').disabled=!can||!who;
   let last=''; try{last=localStorage.getItem(LS_BKLAST)||'';}catch(e){}
   $('#bkLast').textContent=last?'Last backup from this browser: '+new Date(last).toLocaleString():'No backup made from this browser yet.';
 }
@@ -1218,7 +1218,7 @@ function openBackup(){
     d.innerHTML=`<div class="dhead"><span>Backup</span><button class="iconbtn" data-act="close-backup" aria-label="Close">&times;</button></div><div class="dbody">
     <p class="mut">Your calendar lives in Supabase. <b>Back up to OneDrive</b> saves a dated copy of the whole calendar, and a copy of each attached document, in <b>${esc(BACKUP_FOLDER)}</b>. It never deletes anything. The daily PC script (browser-tools-backup.ps1) makes the same kind of backup automatically.</p>
     <p class="stat" id="bkState"></p><p class="stat" id="bkLast"></p>
-    <div class="btnrow"><button class="btn" id="bkSignin" data-act="bk-signin">Sign in with Microsoft</button><button class="btn primary" id="bkNow" data-act="bk-now">Back up to OneDrive</button><button class="btn" id="bkImport" data-act="bk-import">Import a backup file</button><button class="btn" id="bkCheck" data-act="bk-check">Check the documents</button></div>
+    <div class="btnrow"><button class="btn" id="bkSignin" data-act="bk-signin">Sign in with Microsoft</button><button class="btn primary" id="bkNow" data-act="bk-now">Back up to OneDrive</button><button class="btn" id="bkImport" data-act="bk-import">Import a backup file</button><button class="btn" id="bkCheck" data-act="bk-check">Check the documents</button><button class="btn" id="bkOld" data-act="bk-old">Copy old documents</button></div>
     <pre id="bkLog" style="display:none;white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto;background:var(--hover);padding:8px;border-radius:8px;margin-top:10px"></pre>
     <input type="file" id="bkFile" accept=".gz,.json,application/gzip,application/json" hidden></div>
     <div class="dfoot"><span class="sp"></span><button class="btn" data-act="close-backup">Close</button></div>`;
@@ -1317,6 +1317,30 @@ async function importBackup(file){
   bkSetBusy(false);
 }
 /* checks every attached document is in storage; restores missing ones from the OneDrive backup copies */
+async function copyOldDocs(){
+  if(bkBusy||!sbOk()) return;
+  const old=[]; data.items.forEach(it=>(it.docs||[]).forEach(d=>{if(d&&!d.sb&&d.path) old.push({it,d});}));
+  if(!old.length){bkLog('No old OneDrive documents to copy. Every attached document is already in Supabase.');return;}
+  if(!(await getGraphToken())){bkLog('Sign in with Microsoft first (the old documents are read from OneDrive).');return;}
+  bkSetBusy(true); const lg=$('#bkLog'); if(lg){lg.textContent='';}
+  let ok=0; const bad=[];
+  try{
+    bkLog('Copying '+plural(old.length,'old document')+' from OneDrive to Supabase…');
+    for(const {d} of old){
+      try{
+        const blob=await (await graphReq('/me/drive/root:'+encPath('/'+d.path)+':/content')).blob();
+        const rec={id:'d_'+Date.now().toString(36)+Math.random().toString(36).slice(2,8),name:d.name,size:blob.size,type:d.type||blob.type||'',sb:true};
+        const up=await sb.storage.from(FILE_BUCKET).upload(docPath(rec),blob,{contentType:rec.type||'application/octet-stream',upsert:false});
+        if(up.error) throw up.error;
+        d.oldPath=d.path; d.id=rec.id; d.size=rec.size; d.type=rec.type; d.sb=true; delete d.url; delete d.path; ok++;
+      }catch(e){bad.push(d.name+': '+(e.status===404?'not found in OneDrive':sbFail(e)));}
+    }
+    if(ok){commit(); clearTimeout(saveTimer); await saveToDb(); render();}
+    bkLog('Copied '+ok+' of '+old.length+'. The OneDrive originals were left in place.');
+    bad.slice(0,10).forEach(x=>bkLog('  Not copied: '+x));
+  }catch(err){console.error(err);bkLog('COPY PROBLEM: '+sbFail(err));}
+  bkSetBusy(false);
+}
 async function checkDocs(){
   const wasBusy=bkBusy; if(!wasBusy) bkSetBusy(true);
   try{
@@ -2365,6 +2389,7 @@ document.addEventListener('click',async e=>{
     case 'bk-now':runBackup();break;
     case 'bk-import':$('#bkFile').value='';$('#bkFile').click();break;
     case 'bk-check':checkDocs();break;
+    case 'bk-old':copyOldDocs();break;
     case 'actpill':openData();break;
     case 'cancel':$('#editor').close();pendingImportId=null;break;
     case 'save':saveEditor();break;
