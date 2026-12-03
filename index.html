@@ -350,6 +350,7 @@ dialog::backdrop{background:rgba(10,14,18,.5)}
       <button class="pill" id="actPill" data-act="actpill" hidden></button>
       <button class="btn" id="phoneBtn" data-act="phone" title="Rebuild the phone calendar feed now (needs the one-time Install-FeedButton setup on this PC)"></button>
       <button class="pill" id="phoneAddPill" data-act="phoneadd" hidden></button>
+      <button class="pill" id="odPill" data-act="odpill"></button>
       <button class="pill" id="statusPill" data-act="data"></button>
       <div class="seg" role="group" aria-label="View">
         <button data-act="view" data-v="month">Month</button>
@@ -375,9 +376,12 @@ dialog::backdrop{background:rgba(10,14,18,.5)}
 <dialog id="phoneDlg"></dialog>
 <dialog id="trackDlg"></dialog>
 <dialog id="ugRepDlg"></dialog>
+<dialog id="sbDlg"></dialog>
+<dialog id="backupDlg"></dialog>
 <input type="file" id="importFile" accept=".json,application/json" hidden>
 <div class="toast" id="toast" role="status"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3/lib/msal-browser.min.js"></script>
 <script>
 'use strict';
@@ -524,13 +528,18 @@ const IN_FRAME=(()=>{try{return window.self!==window.top;}catch(e){return true;}
 
 /* ====== EDIT THESE LINES BEFORE PUBLISHING (see the setup guide) ====== */
 const GRAPH_CLIENT_ID='5c5944f8-0a74-4cf9-9636-6c3100175115';                       // Application (client) ID from your Azure app registration
-const ONEDRIVE_DATA_PATH='marc.kirsten/Browser Tools/Calendar/calendar-data.json'; // path in your OneDrive, no leading slash
+const ONEDRIVE_DATA_PATH='marc.kirsten/Browser Tools/Calendar/calendar-data.json'; // the one-way OneDrive copy that WeekAhead.ps1 and the dashboard read (the live calendar is in Supabase)
 const ONEDRIVE_ACTIONS_PATH='marc.kirsten/Browser Tools/Action Tracking/action-tracker-data.json'; // leave as '' for no action tracker
 const ONEDRIVE_FEED_STATUS_PATH=ONEDRIVE_DATA_PATH.replace(/[^/]+$/,'calendar-feed-status.json'); // written by WeekAhead.ps1 -Feed next to calendar-data.json; drives the health LED on "Update phone"
 const IS_FAMILY_CALENDAR=false;                                                     // true only in family-calendar.html — hides the "Also add to Family Calendar" tick box there
 const FAMILY_ONEDRIVE_DATA_PATH='marc.kirsten/Browser Tools/Calendar/family-calendar-data.json'; // where copied items are written; leave as '' to turn the feature off
-const ONEDRIVE_EXERCISE_PATH='marc.kirsten/Browser Tools/Exercise Tool/exercise-calendar.json'; // written by the Exercise Tool; '' turns Exercise off
-const EXERCISE_URL=ONEDRIVE_EXERCISE_PATH?'https://mkirsten583.github.io/exercise-tool/':'';       // the Exercise Tool's page address
+const EXERCISE_URL='https://mkirsten583.github.io/exercise-tool/';                  // the Exercise Tool's page address; '' turns Exercise off. Its activities are read from Supabase (same project and sign-in)
+const SB_URL='https://wdbtaxrkuflttpmjsbio.supabase.co';                           // Supabase project "Browser Tools" (public address, safe in the page)
+const SB_KEY='sb_publishable_KLD_TY9p-UfYlIbC0EP1RQ_1a7c8Gss';                      // publishable key; row-level security keeps each user to their own rows
+const AUTH_KEY='calendar-sb-auth-v1', DOC_KEY='main', FILE_BUCKET='calendar-files';
+const BACKUP_FOLDER='marc.kirsten/Browser Tools/Calendar/Backup';                  // button and script backups
+const LS_DBREV='calendar-dbrev-v1', LS_MIRROR='calendar-mirror-v1', LS_EMAIL='calendar-sb-email-v1', LS_BKLAST='calendar-backup-last-v1';
+const APP_VERSION='2026-12-03 · calendar v2.0 (Supabase)';
 const DIARY_URL='https://mkirsten583.github.io/Diary/';                             // the diary page's address; leave as '' to hide the Diary link in the toolbar
 /* ============================================================================ */
 const MSAL_CONFIGURED=!!(GRAPH_CLIENT_ID&&GRAPH_CLIENT_ID!=='YOUR-AZURE-APP-CLIENT-ID');
@@ -566,11 +575,13 @@ const FILTER_KEYS=()=>[...Object.keys(TYPES),...(EXERCISE_URL?['exercise']:[]),.
 const anyFilterOff=()=>FILTER_KEYS().some(k=>filters[k]===false);
 function saveFilters(){try{localStorage.setItem(LS_FILTERS,JSON.stringify(filters));}catch(e){}}
 let lastText=null, dirty=false, rev=0, writing=false, saveTimer=null;
+let sb=null, sbUser=null, dbRev=0, insertOk=false, msReady=false;
 let statusInfo={state:'local',extra:''};
 let actionsState={linked:false,fileName:'',list:[],info:'',error:'',needsPerm:false,det:{}};
 let lastActionsText='';
 let actionsByDate={};
 let msalApp=null, msalAccount=null;
+try{dbRev=+localStorage.getItem(LS_DBREV)||0;}catch(e){}
 
 /* ---------- toast + choice dialog ---------- */
 let toastTimer;
@@ -663,26 +674,30 @@ function travelBits(o){
 let cacheWarned=false;
 function cacheLocal(){
   try{localStorage.setItem(LS_KEY,JSON.stringify(data));}
-  catch(e){if(!cacheWarned){cacheWarned=true;toast(msalAccount?'Images make the calendar too big for a browser copy. OneDrive still has it saved.':'The calendar is too big to keep a copy in this browser (images). Sign in so nothing is lost.');}}
+  catch(e){if(!cacheWarned){cacheWarned=true;toast(sbUser?'Images make the calendar too big for a browser copy. Supabase still has it saved.':'The calendar is too big to keep a copy in this browser (images). Sign in so nothing is lost.');}}
 }
 function setDirtyFlag(v){try{v?localStorage.setItem(LS_DIRTY,'1'):localStorage.removeItem(LS_DIRTY);}catch(e){}}
 function finishLoad(){if(data._m){delete data._m;commit();}}
 function commit(){
   data.savedAt=new Date().toISOString(); rev++; dirty=true; setDirtyFlag(true); cacheLocal();
-  if(msalAccount){setStatus('saving');clearTimeout(saveTimer);saveTimer=setTimeout(()=>saveToOneDrive(),700);}
-  else setStatus('local');
+  if(sbOk()){
+    if(dbRev===0&&!insertOk) setStatus('first');
+    else{setStatus('saving');clearTimeout(saveTimer);saveTimer=setTimeout(()=>saveToDb(),700);}
+  }else setStatus(SB_READY()?'signedout':'local');
 }
 function setStatus(state,extra=''){statusInfo={state,extra,at:new Date()};renderPill();}
 function renderPill(){
   renderPhoneAddPill();
   const p=$('#statusPill'), s=statusInfo; let cls='',tx='';
-  if(s.state==='saved'){cls='ok';tx='Saved to OneDrive';}
+  if(s.state==='saved'){cls='ok';tx='Saved';}
   else if(s.state==='saving'){cls='warn';tx='Saving…';}
-  else if(s.state==='signedout'){cls='warn';tx=hintFirstName()?'Continue as '+hintFirstName():'Sign in to save';}
+  else if(s.state==='signedout'){cls='warn';tx='Sign in to save';}
+  else if(s.state==='first'){cls='warn';tx='Choose first copy – tap';}
   else if(s.state==='error'){cls='bad';tx='Save problem – tap for details';}
-  else {cls='';tx=MSAL_CONFIGURED?'Not signed in – changes stay in this browser':'Not set up – changes stay in this browser';}
+  else {cls='';tx='Database not available – changes stay in this browser';}
   p.className='pill '+cls; p.innerHTML=`<i class="sd"></i><span class="tx">${esc(tx)}</span>`;
   p.title=s.extra||tx;
+  renderOdPill();
   const a=$('#actPill'), st=actionsState;
   if(!st.linked&&!st.needsPerm){a.hidden=true;}
   else{
@@ -697,11 +712,12 @@ function renderPill(){
 function graphUrlFor(path){
   return 'https://graph.microsoft.com/v1.0/me/drive/root:/'+path.split('/').map(encodeURIComponent).join('/')+':/content';
 }
+function setMsReady(v){if(msReady!==v){msReady=v;renderPill();renderData();}}
 async function getGraphToken(){
   if(!msalApp) return null;
-  const acct=msalAccount||msalApp.getAllAccounts()[0]; if(!acct) return null;
-  try{const r=await msalApp.acquireTokenSilent({scopes:GRAPH_SCOPES,account:acct});msalAccount=r.account;return r.accessToken;}
-  catch(e){return null;}
+  const acct=msalAccount||msalApp.getAllAccounts()[0]; if(!acct){setMsReady(false);return null;}
+  try{const r=await msalApp.acquireTokenSilent({scopes:GRAPH_SCOPES,account:acct});msalAccount=r.account;setMsReady(true);return r.accessToken;}
+  catch(e){setMsReady(false);return null;}
 }
 /* Silent token renewal only. When Microsoft needs you again (about once a day on personal accounts) the page says so in the status pill
    instead of opening a popup the browser would block; one click on "Continue as ..." (or an automatic attempt when the page opens) renews it. */
@@ -720,23 +736,6 @@ function clearStuckInteraction(){
   for(const st of [localStorage,sessionStorage]){
     try{Object.keys(st).filter(k=>/interaction\.status/i.test(k)).forEach(k=>st.removeItem(k));}catch(e){}
   }
-}
-/* when the page opens and the saved sign-in has expired: try silently first, then go through Microsoft once (at most every 5 minutes) */
-async function autoReauth(){
-  const h=readHint();
-  setStatus('signedout');
-  if(h&&h.u){
-    try{
-      const r=await msalApp.ssoSilent({scopes:GRAPH_SCOPES,loginHint:h.u});
-      if(r&&r.account){msalAccount=r.account;rememberHint(r.account);return true;}
-    }catch(e){}
-  }
-  if(IN_FRAME) return false;                                   // embedded pages cannot redirect: the pill offers a popup instead
-  let last=0; try{last=+localStorage.getItem(LS_AUTOTRY)||0;}catch(e){}
-  if(Date.now()-last<5*60*1000) return false;                  // already tried a moment ago: wait for a click rather than loop
-  try{localStorage.setItem(LS_AUTOTRY,String(Date.now()));}catch(e){}
-  try{await redirectSignIn();}catch(e){console.error(e);}
-  return false;
 }
 async function graphGetText(path){
   const token=await getGraphToken(); if(!token) throw reauthError();
@@ -783,25 +782,212 @@ async function graphUploadFile(path,file){
   if(!item) throw new Error('Upload did not finish');
   return item;
 }
-async function saveToOneDrive(force=false){
-  if(!msalAccount||writing) return;
+/* ====== Supabase: sign-in, the calendar document, first-time copy ====== */
+
+const SB_READY=()=>!!sb;
+const sbOk=()=>!!(sb&&sbUser);
+function setDbRev(n){dbRev=n;try{localStorage.setItem(LS_DBREV,String(n));}catch(e){}}
+const docPayload=()=>{const p={...data};delete p._m;return p;};
+function sbFail(err){
+  const msg=(err&&(err.message||err.error_description||err.msg))||String(err||'unknown error');
+  const code=err&&(err.code||err.status);
+  if(/invalid login credentials/i.test(msg)) return 'That email or password was not accepted.';
+  if(code==='42P01'||code==='PGRST205'||/does not exist|schema cache|could not find the table/i.test(msg)) return 'The calendar database table is missing. Run calendar-setup.sql in Supabase (SQL Editor), then reload.';
+  if(/bucket not found/i.test(msg)) return 'The document storage is missing. Run calendar-setup.sql in Supabase (SQL Editor), then reload.';
+  if(/failed to fetch|networkerror|load failed/i.test(msg)) return 'Could not reach Supabase. Check your connection.';
+  return msg;
+}
+function pickStorage(){
+  try{const t='__cal_t';window.localStorage.setItem(t,'1');window.localStorage.removeItem(t);return window.localStorage;}
+  catch(e){const m={};return{getItem:k=>k in m?m[k]:null,setItem:(k,v)=>{m[k]=String(v);},removeItem:k=>{delete m[k];}};}
+}
+function startSupabase(){
+  if(!window.supabase){setStatus('local');return false;}
+  try{sb=window.supabase.createClient(SB_URL,SB_KEY,{auth:{storageKey:AUTH_KEY,storage:pickStorage(),persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}});}
+  catch(e){console.error(e);sb=null;setStatus('local');return false;}
+  sb.auth.onAuthStateChange(ev=>{if(ev==='SIGNED_OUT'&&sbUser){sbUser=null;setStatus('signedout');renderData();}});
+  return true;
+}
+function openSbDlg(msg){
+  const d=$('#sbDlg'); let em=''; try{em=localStorage.getItem(LS_EMAIL)||'';}catch(e){}
+  d.innerHTML=`<form id="sbForm"><div class="dhead"><span>Sign in to your calendar</span><button type="button" class="iconbtn" data-act="close-sb" aria-label="Close">&times;</button></div><div class="dbody">
+  <p class="mut">Use the same email and password as the Exercise Tool. This device then stays signed in; there is no daily Microsoft sign-in.</p>
+  <p class="stat" id="sbErr" style="color:var(--danger)" ${msg?'':'hidden'}>${esc(msg||'')}</p>
+  <div class="mapgrid" style="grid-template-columns:1fr"><label class="f wide"><span>Email</span><input id="sbEmail" type="email" autocomplete="username" value="${esc(em)}" required></label>
+  <label class="f wide"><span>Password</span><input id="sbPw" type="password" autocomplete="current-password" required></label></div></div>
+  <div class="dfoot"><span class="sp"></span><button type="button" class="btn" data-act="close-sb">Not now</button><button class="btn primary" type="submit" id="sbGo">Sign in</button></div></form>`;
+  if(!d.open) d.showModal();
+  setTimeout(()=>{const f=$(em?'#sbPw':'#sbEmail');if(f)f.focus();},50);
+}
+document.addEventListener('submit',async e=>{
+  if(!e.target||e.target.id!=='sbForm') return;
+  e.preventDefault();
+  if(!sb) return;
+  const go=$('#sbGo'), err=$('#sbErr'); go.disabled=true; err.hidden=true;
+  const email=$('#sbEmail').value.trim();
+  try{
+    const r=await sb.auth.signInWithPassword({email,password:$('#sbPw').value});
+    if(r.error) throw r.error;
+    try{localStorage.setItem(LS_EMAIL,email);}catch(x){}
+    $('#sbDlg').close();
+    await enterApp(r.data.user);
+  }catch(x){err.textContent=sbFail(x);err.hidden=false;go.disabled=false;}
+});
+async function enterApp(u){
+  sbUser=u;
+  setStatus(dbRev>0?'saved':'saving');
+  await syncFromDb();
+  refreshExerciseFromDb();
+  if(msReady) afterMsReady();
+  renderData();
+}
+async function sbSignOut(){
+  if(!sb) return;
+  try{await sb.auth.signOut();}catch(e){console.error(e);}
+  sbUser=null; setStatus('signedout'); renderData();
+}
+async function dbRead(){
+  const r=await sb.from('calendar_docs').select('data,rev,updated_at').eq('key',DOC_KEY).maybeSingle();
+  if(r.error) throw r.error;
+  return r.data;
+}
+/* writes the whole calendar if nobody else saved since the revision this page read; returns the new revision, or null if someone else did */
+async function putDoc(expect){
+  const doc=docPayload();
+  if(expect>0){
+    const r=await sb.from('calendar_docs').update({data:doc,rev:expect+1,updated_at:new Date().toISOString()}).eq('key',DOC_KEY).eq('rev',expect).select('rev');
+    if(r.error) throw r.error;
+    return r.data&&r.data.length?r.data[0].rev:null;
+  }
+  const r=await sb.from('calendar_docs').insert({user_id:sbUser.id,key:DOC_KEY,data:doc,rev:1}).select('rev');
+  if(r.error){if(r.error.code==='23505') return null;throw r.error;}
+  return r.data[0].rev;
+}
+function adoptDoc(cur){
+  data=normalise(cur.data); setDbRev(cur.rev); insertOk=true; dirty=false; setDirtyFlag(false); cacheLocal(); setStatus('saved'); render(); finishLoad();
+  if(actionsState.linked||actionsState.list.length) rebuildActionIndex();
+  queueMirror();
+}
+async function saveToDb(force=false){
+  if(!sbOk()||writing) return;
+  if(dbRev===0&&!insertOk){setStatus('first');return;}
   writing=true; const startRev=rev;
   try{
-    if(!force){
-      const cur=await graphGetText(ONEDRIVE_DATA_PATH);
-      if(cur!==null&&lastText!==null&&cur!==lastText&&cur.trim()){
-        const c=await askChoice('The data file changed elsewhere','Another device changed the calendar since this page last read it. Which version do you want to keep?',['Load the other version','Overwrite it with what is on this page']);
-        if(c===0){data=normalise(JSON.parse(cur));lastText=cur;dirty=false;setDirtyFlag(false);cacheLocal();setStatus('saved');render();finishLoad();return;}
+    setStatus('saving');
+    let nr=await putDoc(dbRev);
+    if(nr===null){
+      const cur=await dbRead();
+      if(!cur){setDbRev(0);nr=await putDoc(0);}
+      else if(force){setDbRev(cur.rev);nr=await putDoc(dbRev);}
+      else{
+        const c=await askChoice('The calendar changed elsewhere','Another device saved the calendar since this page last read it. Which version do you want to keep?',['Load the other version','Overwrite it with what is on this page']);
+        if(c===0){adoptDoc(cur);return;}
+        setDbRev(cur.rev); nr=await putDoc(dbRev);
       }
     }
-    setStatus('saving');
-    const text=JSON.stringify(data,null,1);
-    await graphPutText(ONEDRIVE_DATA_PATH,text);
-    lastText=text;
-    if(rev===startRev){dirty=false;setDirtyFlag(false);setStatus('saved');}
-    else{clearTimeout(saveTimer);saveTimer=setTimeout(()=>saveToOneDrive(),300);}
-  }catch(e){if(e.reauth){setStatus('signedout');return;}console.error(e);setStatus('error',e.message||String(e));}
+    if(nr===null) throw new Error('The calendar changed again while saving. Try once more.');
+    setDbRev(nr);
+    if(rev===startRev){dirty=false;setDirtyFlag(false);setStatus('saved');queueMirror();}
+    else{clearTimeout(saveTimer);saveTimer=setTimeout(()=>saveToDb(),300);}
+  }catch(e){
+    console.error(e); setStatus('error',sbFail(e));
+    clearTimeout(saveTimer); saveTimer=setTimeout(()=>{if(dirty&&sbOk()) saveToDb();},30000);   // try again in 30 seconds
+  }
   finally{writing=false;}
+}
+async function syncFromDb(){
+  if(!sbOk()) return;
+  try{
+    const cur=await dbRead();
+    if(!cur){await firstRun();return;}
+    if(dbRev>0&&cur.rev===dbRev){
+      insertOk=true;
+      if(dirty){clearTimeout(saveTimer);saveTimer=setTimeout(()=>saveToDb(),300);} else setStatus('saved');
+      queueMirror(); return;
+    }
+    if(dirty){
+      const c=await askChoice('Changes here were not saved yet','This page has changes that never reached Supabase, and the saved calendar has changed since. Keep your changes (and overwrite), or load what is saved now?',['Keep my changes and overwrite','Load the saved version']);
+      if(c===0){setDbRev(cur.rev);insertOk=true;await saveToDb(true);return;}
+    }
+    adoptDoc(cur);
+  }catch(e){console.error(e);setStatus('error',sbFail(e));}
+}
+/* nothing saved in Supabase for this sign-in yet: choose where the first copy comes from */
+let firstBusy=false;
+async function firstRun(){
+  if(firstBusy) return; firstBusy=true;
+  try{
+    setStatus('first');
+    const nItems=data.items.length, nDays=Object.keys(data.dayTypes).length;
+    const opts=['Copy from the OneDrive calendar file'];
+    if(nItems||nDays) opts.push(`Use this browser's copy (${plural(nItems,'item')})`);
+    opts.push('Not now');
+    const c=await askChoice('Your calendar is not in Supabase yet','Nothing is saved in Supabase for this sign-in. Where should the first copy come from? Nothing in OneDrive is changed or deleted by this.',opts);
+    if(c===0) await firstCopyFromOneDrive();
+    else if(c===1&&opts.length===3){insertOk=true;setDbRev(0);await saveToDb(true);}
+  }catch(e){console.error(e);toast('Could not set up the first copy: '+(e.message||e));}
+  finally{firstBusy=false;renderData();}
+}
+async function firstCopyFromOneDrive(){
+  if(!msalApp||!msalAccount||!(await getGraphToken())){
+    toast('Sign in to Microsoft first (the OneDrive button at the top), then choose this again.');
+    return;
+  }
+  const txt=await graphGetText(ONEDRIVE_DATA_PATH);
+  if(txt===null){toast('There is no calendar file in OneDrive at '+ONEDRIVE_DATA_PATH);return;}
+  let obj; try{obj=JSON.parse(txt);}catch(e){toast('The OneDrive calendar file is not valid JSON.');return;}
+  const nd=normalise(obj), n=nd.items.length, days=Object.keys(nd.dayTypes).length;
+  if(!n&&!days){toast('The OneDrive calendar file is empty, so nothing was copied.');return;}
+  const when=obj.savedAt?new Date(obj.savedAt).toLocaleString():'an unknown time';
+  const c=await askChoice('Copy the OneDrive calendar to Supabase?',`The OneDrive file holds ${plural(n,'item')} and ${plural(days,'coloured day')}, last saved ${when}. A safety copy of it is kept in the Calendar Backup folder when the one-way copy first runs.`,['Copy it','Cancel']);
+  if(c!==0) return;
+  data=nd; cacheLocal(); insertOk=true; setDbRev(0); render();
+  await saveToDb(true);
+  if(statusInfo.state==='saved') toast('Copied to Supabase: '+plural(n,'item')+'.');
+}
+
+/* ====== OneDrive (Microsoft): one-way copy, Family Calendar copies, sign-in only when you tap it ====== */
+let mirror={rev:0,at:0,safe:false,state:'idle',err:''}, mirrorTimer=null, mirrorBusy=false;
+try{const m=JSON.parse(localStorage.getItem(LS_MIRROR)||'null');if(m)Object.assign(mirror,{rev:+m.rev||0,at:+m.at||0,safe:!!m.safe});}catch(e){}
+const saveMirrorMeta=()=>{try{localStorage.setItem(LS_MIRROR,JSON.stringify({rev:mirror.rev,at:mirror.at,safe:mirror.safe}));}catch(e){}};
+const mirrorBehind=()=>dbRev>0&&mirror.rev!==dbRev;
+function mirrorAgeText(){return mirror.at?'The OneDrive copy was last updated '+fmtAgo(Date.now()-mirror.at)+'.':'The OneDrive copy has not been updated from Supabase yet.';}
+function queueMirror(delay=2500){
+  clearTimeout(mirrorTimer);
+  if(!dbRev||!msalAccount){renderPill();return;}
+  mirrorTimer=setTimeout(()=>runMirror(),delay); renderPill();
+}
+/* writes calendar-data.json (the same format as before) so the Monday email, the phone feed and the dashboard keep reading OneDrive */
+async function runMirror(force=false){
+  if(mirrorBusy||!dbRev) return;
+  if(!force&&!mirrorBehind()){mirror.state='ok';renderPill();return;}
+  if(dirty&&!force){queueMirror(4000);return;}
+  if(!msalApp||!(await getGraphToken())){mirror.state='idle';renderPill();return;}
+  mirrorBusy=true; mirror.state='saving'; renderPill();
+  const sendRev=dbRev;
+  try{
+    if(!mirror.safe){
+      const old=await graphGetText(ONEDRIVE_DATA_PATH);
+      if(old&&old.trim()){await ensureFolderChain(BACKUP_FOLDER);await graphPutText(BACKUP_FOLDER+'/calendar-data-before-supabase.json',old);}
+      mirror.safe=true; saveMirrorMeta();
+    }
+    await graphPutText(ONEDRIVE_DATA_PATH,JSON.stringify(docPayload(),null,1));
+    mirror.rev=sendRev; mirror.at=Date.now(); mirror.state='ok'; mirror.err=''; saveMirrorMeta();
+  }catch(e){
+    if(e.reauth){mirror.state='idle';}
+    else{console.error(e);mirror.state='error';mirror.err=e.message||String(e);}
+  }
+  finally{mirrorBusy=false;renderPill();}
+  if(mirror.state==='ok'&&mirrorBehind()) queueMirror(1500);
+}
+/* Family Calendar copies: kept in a small queue so a tick made while Microsoft is not signed in is not lost */
+const LS_FAMQ='calendar-family-queue-v1';
+let famQueue=[]; try{famQueue=JSON.parse(localStorage.getItem(LS_FAMQ)||'[]')||[];}catch(e){famQueue=[];}
+const saveFamQueue=()=>{try{localStorage.setItem(LS_FAMQ,JSON.stringify(famQueue));}catch(e){}};
+function addFamOp(op){
+  if(op.t==='purge') famQueue=famQueue.filter(x=>!(x.famId===op.itemId||String(x.famId||'').startsWith(op.itemId+'@')));
+  else famQueue=famQueue.filter(x=>!(x.famId===op.famId));
+  famQueue.push(op); saveFamQueue(); renderPill();
 }
 let familySyncChain=Promise.resolve();
 function queueFamilySync(fn){ familySyncChain=familySyncChain.then(fn).catch(e=>{console.error(e);toast('Could not update Family Calendar: '+(e.message||e));}); return familySyncChain; }
@@ -820,66 +1006,350 @@ function familyStrip(it,occDate){
   }
   return copy;
 }
-async function syncItemToFamilyCalendar(it,removed,occDate){
-  if(!FAMILY_ENABLED||!msalAccount) return;
-  const famId=familyIdFor(it,occDate);
+function flushFamily(){
   return queueFamilySync(async()=>{
+    if(!famQueue.length) return;
+    if(!msalApp||!(await getGraphToken())){renderPill();return;}
+    const ops=famQueue.slice();
     const txt=await graphGetText(FAMILY_ONEDRIVE_DATA_PATH);
     let fam; try{fam=txt?normalise(JSON.parse(txt)):normalise(null);}catch(e){fam=normalise(null);}
-    fam.items=fam.items||[];
-    const idx=fam.items.findIndex(x=>x.id===famId);
-    if(removed){ if(idx>=0) fam.items.splice(idx,1); else return; }
-    else{ const copy=familyStrip(it,occDate); copy.id=famId; if(idx>=0) fam.items[idx]=copy; else fam.items.push(copy); }
-    for(const k of Object.keys(fam.done||{})) if(k.startsWith(famId+'|')&&removed) delete fam.done[k];
-    await graphPutText(FAMILY_ONEDRIVE_DATA_PATH,JSON.stringify(fam,null,1));
+    fam.items=fam.items||[]; fam.done=fam.done||{};
+    let changed=false;
+    for(const op of ops){
+      if(op.t==='put'){
+        const idx=fam.items.findIndex(x=>x.id===op.famId);
+        if(idx>=0) fam.items[idx]=op.copy; else fam.items.push(op.copy);
+        changed=true;
+      }else if(op.t==='del'){
+        const idx=fam.items.findIndex(x=>x.id===op.famId);
+        if(idx>=0){fam.items.splice(idx,1);changed=true;}
+        for(const k of Object.keys(fam.done)) if(k.startsWith(op.famId+'|')){delete fam.done[k];changed=true;}
+      }else if(op.t==='purge'){
+        const before=fam.items.length;
+        fam.items=fam.items.filter(x=>x.id!==op.itemId&&!String(x.id).startsWith(op.itemId+'@'));
+        for(const k of Object.keys(fam.done)) if(k.startsWith(op.itemId+'|')||k.startsWith(op.itemId+'@')){delete fam.done[k];changed=true;}
+        if(fam.items.length!==before) changed=true;
+      }
+    }
+    if(changed) await graphPutText(FAMILY_ONEDRIVE_DATA_PATH,JSON.stringify(fam,null,1));
+    famQueue=famQueue.slice(ops.length); saveFamQueue(); renderPill();
   });
+}
+async function syncItemToFamilyCalendar(it,removed,occDate){
+  if(!FAMILY_ENABLED) return;
+  const famId=familyIdFor(it,occDate);
+  if(removed) addFamOp({t:'del',famId});
+  else addFamOp({t:'put',famId,copy:{...familyStrip(it,occDate),id:famId}});
+  if(msReady) return flushFamily();
+  toast('The Family Calendar copy will be made when you next sign in to OneDrive (the OneDrive button).');
 }
 async function removeFamilyCopiesFor(itemId){
-  if(!FAMILY_ENABLED||!msalAccount) return;
-  return queueFamilySync(async()=>{
-    const txt=await graphGetText(FAMILY_ONEDRIVE_DATA_PATH);
-    let fam; try{fam=txt?normalise(JSON.parse(txt)):normalise(null);}catch(e){fam=normalise(null);}
-    fam.items=fam.items||[];
-    const before=fam.items.length;
-    fam.items=fam.items.filter(x=>x.id!==itemId&&!String(x.id).startsWith(itemId+'@'));
-    for(const k of Object.keys(fam.done||{})) if(k.startsWith(itemId+'|')||k.startsWith(itemId+'@')) delete fam.done[k];
-    if(fam.items.length===before) return;   // nothing was ever shared — skip the network write
-    await graphPutText(FAMILY_ONEDRIVE_DATA_PATH,JSON.stringify(fam,null,1));
-  });
+  if(!FAMILY_ENABLED) return;
+  addFamOp({t:'purge',itemId});
+  if(msReady) return flushFamily();
 }
-async function syncFromOneDrive(){
-  if(!msalAccount) return;
+/* what to do once Microsoft is signed in (or comes back from a lapse) */
+async function afterMsReady(){
+  if(ONEDRIVE_ACTIONS_PATH) refreshActionsFromOneDrive();
+  if(ONEDRIVE_FEED_STATUS_PATH) refreshPhoneHealth();
+  flushFamily(); queueMirror(500);
+}
+function renderOdPill(){
+  const b=$('#odPill'); if(!b) return;
+  const waiting=famQueue.length, behind=mirrorBehind();
+  let cls='',tx,ti;
+  if(!msalApp||!msalAccount||!msReady){
+    cls=(behind||waiting)?'warn':''; tx=msalAccount?'OneDrive: sign in again':'OneDrive: sign in';
+    ti=(msalAccount?'The Microsoft sign-in has lapsed. ':'Not signed in to Microsoft. ')+mirrorAgeText()+(waiting?' '+plural(waiting,'Family Calendar change')+' waiting.':'')+' Tap to sign in. Your Monday email, phone feed and dashboard read the OneDrive copy.';
+  }else if(mirror.state==='saving'){cls='warn';tx='Updating OneDrive…';ti='Writing calendar-data.json to OneDrive.';}
+  else if(mirror.state==='error'){cls='bad';tx='OneDrive problem – tap';ti=mirror.err||'The OneDrive copy could not be written.';}
+  else if(behind||waiting){cls='warn';tx='OneDrive copy behind – tap';ti=mirrorAgeText()+(waiting?' '+plural(waiting,'Family Calendar change')+' waiting.':'')+' Tap to update now.';}
+  else{cls='ok';tx='OneDrive up to date';ti=mirrorAgeText();}
+  b.className='pill '+cls; b.innerHTML=`<i class="sd"></i><span class="tx">${esc(tx)}</span>`; b.title=ti;
+}
+async function odPillClick(){
+  if(!msalApp||!msalAccount||!msReady){signIn();return;}
+  toast('Updating the OneDrive copy…');
+  await Promise.all([runMirror(true),flushFamily()]);
+  toast(mirror.state==='ok'?'OneDrive copy is up to date.':'The OneDrive copy could not be updated: '+(mirror.err||'try again'));
+}
+
+/* ====== Exercise events: read straight from the Exercise Tool's Supabase table ====== */
+const EX_SELECT='id,local_date,type,title:data->>title,time:data->>time,virtual:data->>virtual,duration:data->>duration,distance:data->>distance,avgPower:data->>avgPower,avgHr:data->>avgHr,ascent:data->>ascent,calories:data->>calories,sets:data->sets';
+const exNum=v=>{const n=Number(v);return isFinite(n)&&n>0?n:0;};
+const exKm=m=>m?(m/1000).toFixed(m<100000?1:0)+' km':'';
+const exDur=s=>{const m=Math.round((s||0)/60);return m<60?`${m} min`:`${Math.floor(m/60)} h ${String(m%60).padStart(2,'0')} min`;};
+function exPace(a){
+  if(!a.duration||!a.distance||a.type==='weights') return '';
+  const v=a.distance/a.duration, mm=s=>{s=Math.round(s);return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;};
+  if(a.type==='ride') return (v*3.6).toFixed(1)+' km/h';
+  if(a.type==='row') return mm(500/v)+' /500 m';
+  return mm(1000/v)+' /km';
+}
+/* the same one-line summary the Exercise Tool writes for its calendar feed */
+function exerciseFromRow(r){
+  const a={type:r.type,title:r.title||'',virtual:r.virtual==='true',duration:exNum(r.duration),distance:exNum(r.distance),avgPower:exNum(r.avgPower),avgHr:exNum(r.avgHr),ascent:exNum(r.ascent),calories:exNum(r.calories),sets:Array.isArray(r.sets)?r.sets:[]};
+  const label=EXERCISE_LABELS[a.type]||'Exercise', bits=[], p=exPace(a);
+  if(a.distance) bits.push(exKm(a.distance));
+  if(a.duration) bits.push(exDur(a.duration));
+  if(p) bits.push(p);
+  if(a.avgPower) bits.push(a.avgPower+' W');
+  if(a.avgHr) bits.push(a.avgHr+' bpm');
+  if(a.ascent) bits.push(a.ascent+' m climb');
+  if(a.calories) bits.push(a.calories+' cal');
+  if(a.sets.length) bits.push(a.sets.map(x=>`${x.name} ${x.sets}×${x.reps}${x.weight?` @ ${x.weight} kg`:''}`).join(', '));
+  const title=a.title||((a.virtual?'Virtual ':'')+label.toLowerCase()).replace(/^./,c=>c.toUpperCase());
+  return{id:r.id,date:r.local_date,time:r.time||'',type:r.type,mins:Math.round(a.duration/60),summary:title+(bits.length?': '+bits.join(', '):'')};
+}
+async function refreshExerciseFromDb(){
+  if(!EXERCISE_URL||!sbOk()) return;
   try{
-    const txt=await graphGetText(ONEDRIVE_DATA_PATH);
-    if(txt===null){ await saveToOneDrive(true); return; }  // nothing there yet (brand-new setup) — create it now
-    if(txt===lastText){dirty?(clearTimeout(saveTimer),saveTimer=setTimeout(()=>saveToOneDrive(),300)):setStatus('saved');return;}
-    let obj; try{obj=JSON.parse(txt);}catch(e){setStatus('error','The OneDrive file is not valid JSON.');return;}
-    if(dirty){
-      const c=await askChoice('Changes here were not saved yet','This page has changes that never reached OneDrive. Keep them (and overwrite), or load what is on OneDrive now?',['Keep my changes and overwrite','Load the OneDrive version']);
-      if(c===0){await saveToOneDrive(true);return;}
+    const rows=[];
+    for(let from=0;;from+=1000){
+      const r=await sb.from('activities').select(EX_SELECT).order('local_date',{ascending:false}).range(from,from+999);
+      if(r.error) throw r.error;
+      rows.push(...r.data); if(r.data.length<1000) break;
     }
-    data=normalise(obj); lastText=txt; dirty=false; setDirtyFlag(false); cacheLocal(); setStatus('saved'); render(); finishLoad();
-    if(actionsState.linked||actionsState.list.length) rebuildActionIndex();
-  }catch(e){if(e.reauth){setStatus('signedout');return;}console.error(e);setStatus('error',e.message||String(e));}
+    const list=rows.map(exerciseFromRow);
+    const before=JSON.stringify(exerciseByDate); indexExercise(list);
+    try{localStorage.setItem(LS_EXERCISE,JSON.stringify(list));}catch(e){}
+    if(JSON.stringify(exerciseByDate)!==before&&!painting) render();
+  }catch(e){console.error(e);}     // keeps the last copy that was read (the Exercise Tool's tables may not be set up in this project)
 }
+
+/* ====== Documents on underground visits: private Supabase storage ====== */
+const docPath=d=>sbUser.id+'/'+d.id;
+async function removeStored(list){
+  if(!sbOk()) return;
+  const paths=(list||[]).filter(d=>d&&d.sb).map(docPath);
+  if(!paths.length) return;
+  try{const r=await sb.storage.from(FILE_BUCKET).remove(paths);if(r.error) console.error(r.error);}catch(e){console.error(e);}
+}
+async function openStoredDoc(id){
+  const d=[...editDocs,...data.items.flatMap(i=>i.docs||[])].find(x=>x&&x.id===id);
+  if(!d) return;
+  if(!d.sb){const u=safeUrl(d.url);if(u)window.open(u,'_blank','noopener');return;}
+  if(!sbOk()){toast('Sign in first to open documents.');return;}
+  const w=window.open('about:blank','_blank');
+  const r=await sb.storage.from(FILE_BUCKET).createSignedUrl(docPath(d),3600);
+  if(r.error){if(w)w.close();toast('Could not open '+d.name+': '+sbFail(r.error));return;}
+  if(w){try{w.opener=null;}catch(e){}w.location.href=r.data.signedUrl;} else window.location.href=r.data.signedUrl;
+}
+document.addEventListener('click',e=>{
+  const a=e.target.closest&&e.target.closest('[data-opendoc]'); if(!a) return;
+  e.preventDefault(); openStoredDoc(a.dataset.opendoc);
+});
+const docLink=(d,cls)=>d.sb?`<a href="#" data-opendoc="${esc(d.id)}" title="Open">${esc(d.name)}</a>`:(safeUrl(d.url)?`<a href="${esc(safeUrl(d.url))}" target="_blank" rel="noopener" title="Open in OneDrive">${esc(d.name)}</a>`:`<span>${esc(d.name)}</span>`);
+
+/* Microsoft sign-in: only when you tap it (the OneDrive button or Data and sync). The page never redirects to Microsoft on its own. */
 async function signIn(){
   if(!MSAL_CONFIGURED){toast('Set GRAPH_CLIENT_ID in the file before publishing it.');return;}
   try{
-    if(!IN_FRAME){ try{localStorage.setItem(LS_AUTOTRY,String(Date.now()));}catch(e){} await redirectSignIn(); return; }   // page leaves and comes straight back; Microsoft usually asks nothing
+    if(!IN_FRAME){ await redirectSignIn(); return; }   // page leaves and comes straight back; Microsoft usually asks nothing
     const h=readHint(), req={scopes:GRAPH_SCOPES}; if(h&&h.u) req.loginHint=h.u;
     const r=await msalApp.loginPopup(req); msalAccount=r.account; rememberHint(r.account);
-    renderData(); await syncFromOneDrive();
-    if(ONEDRIVE_ACTIONS_PATH) await refreshActionsFromOneDrive();
-    await refreshExerciseFromOneDrive();
-    if(ONEDRIVE_FEED_STATUS_PATH) refreshPhoneHealth();
-    renderPill();
+    setMsReady(true); renderData(); renderPill(); afterMsReady();
   }catch(e){toast('Sign-in was not completed: '+e.message);}
 }
 function signOut(){
-  const acct=msalAccount; msalAccount=null; setStatus('local'); renderData(); renderPill();
-  try{localStorage.removeItem(LS_HINT);localStorage.removeItem(LS_AUTOTRY);}catch(e){}
+  const acct=msalAccount; msalAccount=null; msReady=false; renderData(); renderPill();
+  try{localStorage.removeItem(LS_HINT);}catch(e){}
   if(acct) msalApp.logoutPopup({account:acct}).catch(()=>{});
 }
+/* ====== Backup to OneDrive (button), restore, file check ====== */
+let bkBusy=false;
+const encPath=p=>p.split('/').map(encodeURIComponent).join('/');
+async function graphReq(path,options){
+  const token=await getGraphToken(); if(!token) throw reauthError();
+  options=options||{}; options.headers=Object.assign({Authorization:'Bearer '+token},options.headers||{});
+  const res=await fetch(path.startsWith('http')?path:'https://graph.microsoft.com/v1.0'+path,options);
+  if(!res.ok){const t=await res.text().catch(()=>'');const e=new Error('OneDrive '+res.status+': '+t.slice(0,200));e.status=res.status;throw e;}
+  return res;
+}
+async function ensureFolderChain(path){
+  const parts=path.split('/').filter(Boolean); let cum='';
+  for(const seg of parts){
+    const parent=cum; cum+='/'+seg;
+    try{await graphReq('/me/drive/root:'+encPath(cum));continue;}catch(e){if(e.status!==404)throw e;}
+    await graphReq(parent?'/me/drive/root:'+encPath(parent)+':/children':'/me/drive/root/children',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:seg,folder:{},'@microsoft.graph.conflictBehavior':'replace'})});
+  }
+}
+async function graphListMap(folder){
+  const map={}; let url='/me/drive/root:'+encPath('/'+folder)+':/children?$top=200';
+  try{while(url){const j=await (await graphReq(url)).json();(j.value||[]).forEach(it=>{if(!it.folder)map[it.name]=it.size;});url=j['@odata.nextLink']||'';}}
+  catch(e){if(e.status!==404)throw e;}
+  return map;
+}
+/* the name a copy has in Backup/Files; must match Get-BackupName in browser-tools-backup.ps1 */
+function backupName(id,name){
+  let n=name||'file'; n=n.replace(/[\\/:*?"<>|#%]+/g,'-'); if(n.length>80) n=n.slice(-80); n=n.replace(/[. ]+$/,''); return id+' '+n;
+}
+async function gzipText(text){
+  const cs=new CompressionStream('gzip'), w=cs.writable.getWriter(); w.write(new TextEncoder().encode(text)); w.close();
+  return new Uint8Array(await new Response(cs.readable).arrayBuffer());
+}
+async function gunzipBytes(bytes){
+  const ds=new DecompressionStream('gzip'), w=ds.writable.getWriter(); w.write(bytes); w.close();
+  return new TextDecoder().decode(await new Response(ds.readable).arrayBuffer());
+}
+const pad2=n=>(n<10?'0':'')+n;
+function stamp(){const d=new Date();return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate())+'_'+pad2(d.getHours())+pad2(d.getMinutes())+pad2(d.getSeconds());}
+const allDocs=(src)=>(src||data).items.flatMap(i=>(i.docs||[]).filter(d=>d&&d.sb));
+function bkLog(t,replaceLast){
+  const el=$('#bkLog'); if(!el) return;
+  const lines=el.textContent?el.textContent.split('\n'):[];
+  if(replaceLast&&lines.length) lines[lines.length-1]=t; else lines.push(t);
+  el.textContent=lines.join('\n'); el.style.display='block'; el.scrollTop=el.scrollHeight;
+}
+function drawBackup(){
+  const d=$('#backupDlg'); if(!d.dataset.built) return;
+  const who=msalAccount&&msReady?(msalAccount.username||'your Microsoft account'):'';
+  $('#bkState').textContent=who?'OneDrive: signed in as '+who:'OneDrive: not signed in';
+  $('#bkSignin').hidden=!!who; $('#bkSignin').disabled=bkBusy;
+  const can=!bkBusy&&sbOk()&&dbRev>0;
+  $('#bkNow').disabled=!can||!who; $('#bkImport').disabled=!can; $('#bkCheck').disabled=!can;
+  let last=''; try{last=localStorage.getItem(LS_BKLAST)||'';}catch(e){}
+  $('#bkLast').textContent=last?'Last backup from this browser: '+new Date(last).toLocaleString():'No backup made from this browser yet.';
+}
+function openBackup(){
+  const d=$('#backupDlg');
+  if(!d.dataset.built){
+    d.dataset.built='1';
+    d.innerHTML=`<div class="dhead"><span>Backup</span><button class="iconbtn" data-act="close-backup" aria-label="Close">&times;</button></div><div class="dbody">
+    <p class="mut">Your calendar lives in Supabase. <b>Back up to OneDrive</b> saves a dated copy of the whole calendar, and a copy of each attached document, in <b>${esc(BACKUP_FOLDER)}</b>. It never deletes anything. The daily PC script (browser-tools-backup.ps1) makes the same kind of backup automatically.</p>
+    <p class="stat" id="bkState"></p><p class="stat" id="bkLast"></p>
+    <div class="btnrow"><button class="btn" id="bkSignin" data-act="bk-signin">Sign in with Microsoft</button><button class="btn primary" id="bkNow" data-act="bk-now">Back up to OneDrive</button><button class="btn" id="bkImport" data-act="bk-import">Import a backup file</button><button class="btn" id="bkCheck" data-act="bk-check">Check the documents</button></div>
+    <pre id="bkLog" style="display:none;white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto;background:var(--hover);padding:8px;border-radius:8px;margin-top:10px"></pre>
+    <input type="file" id="bkFile" accept=".gz,.json,application/gzip,application/json" hidden></div>
+    <div class="dfoot"><span class="sp"></span><button class="btn" data-act="close-backup">Close</button></div>`;
+  }
+  drawBackup(); if(!d.open) d.showModal();
+  getGraphToken().then(drawBackup);
+}
+document.addEventListener('change',e=>{if(e.target&&e.target.id==='bkFile'&&e.target.files[0]){importBackup(e.target.files[0]);e.target.value='';}});
+function bkSetBusy(b){bkBusy=b;drawBackup();}
+function docSummary(){
+  const days=Object.keys(data.dayTypes||{}).length;
+  return {items:data.items.length,days,documents:allDocs().length};
+}
+async function runBackup(){
+  if(bkBusy||!sbOk()||dbRev<1) return;
+  bkSetBusy(true); const lg=$('#bkLog'); if(lg){lg.textContent='';}
+  try{
+    if(dirty){bkLog('Saving your latest changes first…');clearTimeout(saveTimer);await saveToDb();}
+    if(!(await getGraphToken())) throw new Error('The OneDrive sign-in has lapsed. Press "Sign in with Microsoft", then try again.');
+    bkLog('Reading the calendar from Supabase…');
+    const r=await sb.from('calendar_docs').select('*').eq('key',DOC_KEY);
+    if(r.error) throw r.error;
+    if(!r.data.length) throw new Error('Nothing is saved in Supabase yet, so there is nothing to back up.');
+    const row=r.data[0], sum={items:(row.data.items||[]).length,days:Object.keys(row.data.dayTypes||{}).length,documents:allDocs(row.data).length};
+    const text=JSON.stringify({app:'calendar',version:1,source:'backup button',made:new Date().toISOString(),counts:{docs:r.data.length},summary:sum,docs:r.data});
+    let bytes,ext='.json.gz',ctype='application/gzip';
+    if(window.CompressionStream&&window.DecompressionStream){
+      bytes=await gzipText(text);
+      if((await gunzipBytes(bytes))!==text) throw new Error('The data file did not read back correctly, so nothing was saved.');
+    }else{bytes=new TextEncoder().encode(text);ext='.json';ctype='application/json';}
+    const fname='calendar-backup-'+stamp()+ext;
+    bkLog('Saving '+fname+'…');
+    await ensureFolderChain(BACKUP_FOLDER);
+    const tok=await getGraphToken();
+    const big=bytes.length>4*1024*1024;
+    if(big){await graphUploadFile(BACKUP_FOLDER+'/'+fname,new File([bytes],fname,{type:ctype}));}
+    else{const w=await fetch(graphUrlFor(BACKUP_FOLDER+'/'+fname),{method:'PUT',headers:{Authorization:'Bearer '+tok,'Content-Type':ctype},body:bytes});if(!w.ok) throw new Error('OneDrive save failed (HTTP '+w.status+')');}
+    const listed=await graphListMap(BACKUP_FOLDER);
+    if(listed[fname]!==bytes.length) throw new Error('OneDrive does not show the data file at the expected size.');
+    bkLog('Saved '+fname+': '+plural(sum.items,'item')+', '+plural(sum.days,'coloured day')+', '+plural(sum.documents,'document')+'.',true);
+    // documents
+    const recs=allDocs(row.data), filesFolder=BACKUP_FOLDER+'/Files';
+    let copied=0,there=0; const failed=[];
+    if(recs.length){
+      await ensureFolderChain(filesFolder);
+      const have=await graphListMap(filesFolder);
+      for(let i=0;i<recs.length;i++){
+        const rec=recs[i], bname=backupName(rec.id,rec.name);
+        if(have[bname]!==undefined&&(!rec.size||have[bname]===rec.size)){there++;continue;}
+        try{
+          const dl=await sb.storage.from(FILE_BUCKET).download(docPath(rec));
+          if(dl.error) throw dl.error;
+          await graphUploadFile(filesFolder+'/'+bname,new File([dl.data],bname,{type:rec.type||dl.data.type||'application/octet-stream'}));
+          copied++;
+        }catch(e){failed.push((rec.name||rec.id)+': '+(e.reauth?'OneDrive sign-in lapsed':sbFail(e)));}
+        bkLog('Copying documents… '+(copied+there+failed.length)+' of '+recs.length,i>0);
+      }
+    }
+    bkLog('Documents: '+copied+' copied, '+there+' already in the backup, '+failed.length+' NOT backed up.');
+    failed.slice(0,10).forEach(f=>bkLog('  Not backed up: '+f));
+    bkLog(failed.length?'Some documents were not backed up. Press Check the documents, then back up again.':'Backup complete.');
+    try{localStorage.setItem(LS_BKLAST,new Date().toISOString());}catch(e){}
+  }catch(err){console.error(err);bkLog('BACKUP PROBLEM: '+(err&&err.reauth?'The OneDrive sign-in has lapsed. Press "Sign in with Microsoft", then try again.':(err&&err.message?err.message:err)));}
+  bkSetBusy(false);
+}
+/* adds only what the calendar does not have yet */
+function mergeMissing(inc){
+  const have=new Set(data.items.map(i=>i.id)); let added=0;
+  for(const it of inc.items||[]) if(it&&it.id&&!have.has(it.id)){data.items.push(it);added++;}
+  for(const k of ['dayTypes','dayNotes','boysDays','schoolDays','done']) for(const [key,v] of Object.entries(inc[k]||{})) if(!(key in data[k])){data[k][key]=v;added++;}
+  for(const k of ['sexLog','periods']){const ids=new Set(data[k].map(x=>x.id));for(const x of inc[k]||[]) if(x&&!ids.has(x.id)){data[k].push(x);added++;}}
+  return added;
+}
+async function importBackup(file){
+  if(bkBusy||!sbOk()||dbRev<1) return;
+  bkSetBusy(true); const lg=$('#bkLog'); if(lg){lg.textContent='';}
+  try{
+    const bytes=new Uint8Array(await file.arrayBuffer());
+    const text=(bytes[0]===0x1f&&bytes[1]===0x8b)?await gunzipBytes(bytes):new TextDecoder().decode(bytes);
+    const obj=JSON.parse(text);
+    if(!obj||obj.app!=='calendar'||!Array.isArray(obj.docs)) throw new Error('That is not a calendar backup file.');
+    const row=obj.docs.find(x=>x&&x.key===DOC_KEY&&x.data);
+    if(!row) throw new Error('That backup does not hold the main calendar.');
+    const inc=normalise(row.data), n=inc.items.length, days=Object.keys(inc.dayTypes).length;
+    const made=obj.made?new Date(obj.made).toLocaleString():'an unknown time';
+    const c=await askChoice('Restore from this backup?',`The backup was made ${made} and holds ${plural(n,'item')} and ${plural(days,'coloured day')}. The calendar now holds ${plural(data.items.length,'item')}. "Add what is missing" keeps everything you have and adds what the backup has and the calendar does not (it cannot undo an edit). "Replace everything" makes the calendar exactly the backup.`,['Add what is missing','Replace everything with the backup','Cancel']);
+    if(c===0){
+      const added=mergeMissing(inc);
+      if(!added){bkLog('Nothing to add: everything in this backup is already in the calendar.');}
+      else{commit();render();bkLog('Added '+added+' thing(s) from the backup.');}
+    }else if(c===1){
+      data=normalise(inc); delete data._m; commit(); render(); bkLog('The calendar now matches the backup.');
+    }else bkLog('Cancelled.');
+    if(c===0||c===1){bkSetBusy(false);await checkDocs();return;}
+  }catch(err){console.error(err);bkLog('IMPORT PROBLEM: '+(err&&err.message?err.message:err));}
+  bkSetBusy(false);
+}
+/* checks every attached document is in storage; restores missing ones from the OneDrive backup copies */
+async function checkDocs(){
+  const wasBusy=bkBusy; if(!wasBusy) bkSetBusy(true);
+  try{
+    const recs=allDocs(); if(!recs.length){bkLog('There are no attached documents to check.');}
+    else{
+      bkLog('Checking '+plural(recs.length,'document')+' in storage…');
+      const have=new Set();
+      for(let off=0;;off+=1000){
+        const r=await sb.storage.from(FILE_BUCKET).list(sbUser.id,{limit:1000,offset:off});
+        if(r.error) throw r.error; (r.data||[]).forEach(o=>have.add(o.name)); if((r.data||[]).length<1000) break;
+      }
+      const missing=recs.filter(d=>!have.has(d.id));
+      if(!missing.length) bkLog((recs.length===1?'The document is':'All '+plural(recs.length,'document')+' are')+' in storage.');
+      else{
+        bkLog(missing.length+' missing from storage.');
+        const ready=!!(await getGraphToken());
+        let back=0; const lost=[];
+        for(const d of missing){
+          if(!ready){lost.push(d.name+': sign in to OneDrive to restore it');continue;}
+          try{
+            const blob=await (await graphReq('/me/drive/root:'+encPath('/'+BACKUP_FOLDER+'/Files/'+backupName(d.id,d.name))+':/content')).blob();
+            const up=await sb.storage.from(FILE_BUCKET).upload(docPath(d),blob,{contentType:d.type||blob.type||'application/octet-stream',upsert:true});
+            if(up.error) throw up.error; back++;
+          }catch(e){lost.push(d.name+': '+(e.status===404?'no backup copy found':sbFail(e)));}
+        }
+        bkLog('Restored '+back+' from the OneDrive backup; '+lost.length+' could not be restored.');
+        lost.slice(0,10).forEach(x=>bkLog('  '+x));
+      }
+    }
+  }catch(err){console.error(err);bkLog('CHECK PROBLEM: '+sbFail(err));}
+  if(!wasBusy) bkSetBusy(false);
+}
+
 function exportJson(){
   const blob=new Blob([JSON.stringify(data,null,1)],{type:'application/json'});
   const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='calendar-data.json'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
@@ -987,17 +1457,6 @@ function indexExercise(list){
   exerciseByDate=by;
 }
 function loadExerciseCache(){try{indexExercise(JSON.parse(localStorage.getItem(LS_EXERCISE)||'[]'));}catch(e){}}
-async function refreshExerciseFromOneDrive(){
-  if(!EXERCISE_URL||!msalAccount) return;
-  try{
-    const txt=await graphGetText(ONEDRIVE_EXERCISE_PATH);
-    const list=txt===null?[]:JSON.parse(txt).activities;
-    if(!Array.isArray(list)) return;
-    const before=JSON.stringify(exerciseByDate); indexExercise(list);
-    try{localStorage.setItem(LS_EXERCISE,JSON.stringify(list));}catch(e){}
-    if(JSON.stringify(exerciseByDate)!==before&&!painting) render();
-  }catch(e){console.error(e);}     // keeps the last copy that was read
-}
 const exerciseLink=(ds,add)=>EXERCISE_URL+'?date='+ds+(add?'&new=1':'');
 const openExercise=(ds,add)=>window.open(exerciseLink(ds,add),'_blank','noopener');
 const exerciseKinds=list=>{const n={};for(const a of list){const l=EXERCISE_LABELS[a.type]||'Exercise';n[l]=(n[l]||0)+1;}return Object.entries(n).map(([l,c])=>c>1?`${l} ×${c}`:l).join(', ');};
@@ -1426,12 +1885,20 @@ async function printOutlook(){
   },120);
 }
 async function updatePhone(){
-  if(!msalAccount){toast('Sign in first (the pill at the top right). The phone update reads the OneDrive file.');return;}
-  // make sure the latest changes have reached OneDrive before the PC script reads its local synced copy
+  // the PC script reads the OneDrive copy: make sure your latest changes are in Supabase and then in that copy
   try{
-    if(dirty){clearTimeout(saveTimer);await saveToOneDrive();}
+    if(dirty&&sbOk()){clearTimeout(saveTimer);await saveToDb();}
     for(let i=0;i<30&&writing;i++) await new Promise(r=>setTimeout(r,100));
   }catch(e){}
+  if(!msalApp||!msalAccount||!(await getGraphToken())){
+    toast('Sign in to OneDrive first (the OneDrive button at the top). The phone update reads the OneDrive copy, which '+(mirror.at?'was last updated '+fmtAgo(Date.now()-mirror.at):'has not been updated yet')+'.');
+    return;
+  }
+  if(mirrorBehind()||mirror.state!=='ok'){
+    toast('Updating the OneDrive copy first…');
+    await runMirror(true);
+    if(mirror.state!=='ok'){toast('Could not update the OneDrive copy: '+(mirror.err||'try again')+'. The phone update was not started.');return;}
+  }
   const a=document.createElement('a'); a.href='calendarfeed:update'; a.style.display='none';
   document.body.appendChild(a); a.click(); a.remove();
   toast('Sent to your PC. A notification appears when the phone calendar has been updated.');
@@ -1521,6 +1988,7 @@ function renderPhoneDlg(){
     +`<div class="dfoot"><span class="sp"></span><button class="btn" data-act="cancel">Close</button></div>`;
 }
 function openEditor(type,id,date,seed){
+  editUploaded=[]; editDocsCommitted=false;
   const ex=id?data.items.find(i=>i.id===id):null; if(id&&!ex) return;
   type=ex?ex.type:type;
   const defaults={chore:{repeat:'week'},special:{repeat:'year',kind:'Birthday'},travel:{mode:'Flight',departDate:date,arriveDate:date},holiday:{endDate:date},stay:{checkInDate:date,checkOutDate:date?fromDayNum(dayNum(date)+1):''},appt:{},work:{}};
@@ -1632,6 +2100,8 @@ function saveEditor(){
   if(ex) data.items[data.items.indexOf(ex)]=it; else data.items.push(it);
   if(!ex&&filters[type]===false){delete filters[type];saveFilters();}   // a newly added item should never vanish because its type is switched off
   if(it.date&&!ex) selected=it.date; else if(type==='travel'&&!ex) selected=it.departDate; else if(type==='stay'&&!ex) selected=it.checkInDate;
+  editDocsCommitted=true;
+  if(ex&&ex.docs) removeStored(ex.docs.filter(o=>!editDocs.some(n=>n.id===o.id)));   // documents taken off this visit are removed from storage (backup copies are kept)
   d.close(); commit(); render(); toast('Saved');
   if(FAMILY_ENABLED){
     const occDate=editDate||it.date||it.departDate||it.checkInDate||'';
@@ -1648,6 +2118,7 @@ function deleteItem(){
   data.items=data.items.filter(i=>i.id!==id);
   for(const k of Object.keys(data.done)) if(k.startsWith(id+'|')) delete data.done[k];
   d.close(); commit(); render();
+  if(it.docs) removeStored(it.docs);
   if(FAMILY_ENABLED&&it.family) removeFamilyCopiesFor(id);   // clears every occurrence of this series that was ever shared, not just the last one
 }
 
@@ -1656,15 +2127,19 @@ function openData(){renderData();const d=$('#dataDlg');if(!d.open)d.showModal();
 function renderData(){
   const d=$('#dataDlg'); if(!d.open&&!d.dataset.built) {d.dataset.built='1';}
   const a=data.settings.actions, st=actionsState, det=st.det||{};
-  const signedIn=!!msalAccount;
-  const who=signedIn?(msalAccount.username||msalAccount.name||'your Microsoft account'):'';
+  const msIn=!!(msalAccount&&msReady), msWho=msalAccount?(msalAccount.username||msalAccount.name||'your Microsoft account'):'';
+  const dbLine=!SB_READY()?'The database library could not load, so changes stay in this browser.':sbOk()
+    ?`Signed in as <b>${esc(sbUser.email||'your account')}</b>. ${esc(statusInfo.state==='saved'?'All changes saved.':statusInfo.state==='saving'?'Saving…':statusInfo.state==='error'?('Problem: '+statusInfo.extra):statusInfo.state==='first'?'Nothing is saved in Supabase yet.':'')}${dbRev?' Saved version '+dbRev+'.':''}`
+    :'Not signed in. Changes are kept in this browser only.';
   d.innerHTML=`<div class="dhead"><span>Data and sync</span><button class="iconbtn" data-act="close-data" aria-label="Close">&times;</button></div><div class="dbody">
-  <h3>Microsoft sign-in (OneDrive)</h3>
-  <p class="mut">${MSAL_CONFIGURED
-    ?'Signs in with your Microsoft account so the calendar can read and save your data straight to OneDrive, from any device — a phone included.'
-    :'Not set up yet: GRAPH_CLIENT_ID still needs to be filled in at the top of this file (see the setup guide) before sign-in will work.'}</p>
-  <p class="stat">${signedIn?`Signed in as <b>${esc(who)}</b>. Saving to <b>${esc(ONEDRIVE_DATA_PATH)}</b>. ${esc(statusInfo.state==='saved'?'All changes saved.':statusInfo.state==='error'?('Problem: '+statusInfo.extra):'')}`:'Not signed in. Changes are kept in this browser only.'}</p>
-  <div class="btnrow">${MSAL_CONFIGURED?(signedIn?'<button class="btn" data-act="msal-signout">Sign out</button>':'<button class="btn primary" data-act="msal-signin">Sign in with Microsoft</button>'):''}<button class="btn" data-act="export">Export copy</button><button class="btn" data-act="import">Import…</button></div>
+  <h3>Calendar database (Supabase)</h3>
+  <p class="mut">Your calendar is saved in your Supabase project, with the same email and password as the Exercise Tool. A device stays signed in, so there is no daily sign-in.</p>
+  <p class="stat">${dbLine}</p>
+  <div class="btnrow">${sbOk()?'<button class="btn" data-act="sb-signout">Sign out</button>':(SB_READY()?'<button class="btn primary" data-act="sb-signin">Sign in</button>':'')}${sbOk()&&dbRev===0?'<button class="btn primary" data-act="first-copy">Choose where the first copy comes from</button>':''}<button class="btn" data-act="export">Export copy</button><button class="btn" data-act="import">Import…</button><button class="btn" data-act="backup-open">Backup…</button></div>
+  <h3>OneDrive (Microsoft)</h3>
+  <p class="mut">OneDrive now holds backups, a one-way copy of the calendar (calendar-data.json) that your Monday email, phone feed and dashboard read, the Family Calendar copies, and the Actions pill. The page only goes to Microsoft when you tap a sign-in button.</p>
+  <p class="stat">${MSAL_CONFIGURED?(msIn?`Signed in as <b>${esc(msWho)}</b>.`:(msalAccount?'The Microsoft sign-in has lapsed.':'Not signed in.')):'Microsoft sign-in is not set up.'} ${esc(mirrorAgeText())}${famQueue.length?' '+esc(plural(famQueue.length,'Family Calendar change'))+' waiting.':''}${mirror.state==='error'?' <span style="color:var(--danger)">Problem: '+esc(mirror.err)+'</span>':''}</p>
+  <div class="btnrow">${MSAL_CONFIGURED?(msIn?'<button class="btn primary" data-act="od-update">Update the OneDrive copy now</button><button class="btn" data-act="msal-signout">Sign out of Microsoft</button>':'<button class="btn primary" data-act="msal-signin">Sign in with Microsoft</button>'):''}</div>
   <h3>Add items from your phone</h3>
   <p class="mut">Add appointments, chores and other items from an iPhone Shortcut. It drops them in a private queue; open this to bring each one into the calendar.</p>
   <p class="stat">${(data.settings.phoneQueue&&data.settings.phoneQueue.id)?`Connected. ${plural(phonePending.length,'item')} waiting.`:'Not set up yet.'}</p>
@@ -1672,15 +2147,16 @@ function renderData(){
     ?`<div class="btnrow"><button class="btn" data-act="phoneadd-check">Check now</button><button class="btn danger" data-act="phoneadd-unlink">Unlink</button></div>`
     :`<div class="mapgrid"><label class="f wide"><span>Queue ID (printed by .\WeekAhead.ps1 -SetupPhoneAdd)</span><input id="phoneQueueId" placeholder="paste the ID here"></label></div><div class="btnrow"><button class="btn primary" data-act="phoneadd-save">Save</button></div>`}
   ${ONEDRIVE_ACTIONS_PATH?`<h3>Action tracker</h3>
-  <p class="mut">Reads action-tracker-data.json from the path set in ONEDRIVE_ACTIONS_PATH at the top of this file, to show how many open actions are due each day. It looks for a due-date field, a title and a status automatically; override below if it guesses wrong.</p>
+  <p class="mut">Reads action-tracker-data.json from the path set in ONEDRIVE_ACTIONS_PATH at the top of this file, to show how many open actions are due each day. It looks for a due-date field, a title and a status automatically; override below if it guesses wrong. Needs the Microsoft sign-in.</p>
   <p class="stat">${st.linked?esc(st.info||st.fileName):'Not read yet.'}${st.error?`<br><span style="color:var(--danger)">${esc(st.error)}</span>`:''}</p>
-  <div class="btnrow">${signedIn?'<button class="btn primary" data-act="reload-actions">Reload now</button>':''}</div>
+  <div class="btnrow">${msIn?'<button class="btn primary" data-act="reload-actions">Reload now</button>':''}</div>
   <div class="mapgrid">
     <label class="f"><span>Due-date field</span><input id="mapDue" value="${esc(a.dueField)}" placeholder="${esc(det.due||'auto')}"></label>
     <label class="f"><span>Title field</span><input id="mapTitle" value="${esc(a.titleField)}" placeholder="${esc(det.title||'auto')}"></label>
     <label class="f"><span>Status field</span><input id="mapStatus" value="${esc(a.statusField)}" placeholder="${esc(det.status||'auto')}"></label>
   </div>
   <div class="btnrow"><button class="btn" data-act="apply-map">Apply field names</button></div>`:''}
+  <p class="mut" style="margin-top:16px">${esc(APP_VERSION)}</p>
   </div><div class="dfoot"><span class="sp"></span><button class="btn" data-act="close-data">Close</button></div>`;
 }
 
@@ -1876,7 +2352,19 @@ document.addEventListener('click',async e=>{
     case 'phone':updatePhone();break;
     case 'filters-all':filters={};saveFilters();render();break;
     case 'setmark':{const f=data[MARKERS[el.dataset.key].field];if(f[selected])delete f[selected];else f[selected]=true;commit();render();break;}
-    case 'data':statusInfo.state==='signedout'?signIn():openData();break;
+    case 'data':statusInfo.state==='signedout'?openSbDlg():statusInfo.state==='first'?firstRun():openData();break;
+    case 'odpill':odPillClick();break;
+    case 'close-sb':$('#sbDlg').close();break;
+    case 'sb-signin':$('#dataDlg').close();openSbDlg();break;
+    case 'sb-signout':sbSignOut();break;
+    case 'first-copy':$('#dataDlg').close();firstRun();break;
+    case 'od-update':odPillClick();break;
+    case 'backup-open':openBackup();break;
+    case 'close-backup':$('#backupDlg').close();break;
+    case 'bk-signin':signIn();break;
+    case 'bk-now':runBackup();break;
+    case 'bk-import':$('#bkFile').value='';$('#bkFile').click();break;
+    case 'bk-check':checkDocs();break;
     case 'actpill':openData();break;
     case 'cancel':$('#editor').close();pendingImportId=null;break;
     case 'save':saveEditor();break;
@@ -1948,7 +2436,7 @@ document.addEventListener('drop',e=>{
 
 /* ---------- underground visits: editor lists and period report ---------- */
 let editAreas=[], editConvos=[], editDocs=[];
-const UG_DOC_FOLDER=ONEDRIVE_DATA_PATH.replace(/[^/]+$/,'')+'Underground Documents/', MAX_DOC_MB=50;
+const MAX_DOC_MB=50;
 function ugMins(it){
   if(!it.startTime||!it.endTime) return null;
   const a=it.startTime.split(':').map(Number), b=it.endTime.split(':').map(Number); let m=(b[0]*60+b[1])-(a[0]*60+a[1]); if(m<0) m+=1440; return m;
@@ -1964,20 +2452,22 @@ const fmtSize=b=>b>=1048576?(b/1048576).toFixed(1)+' MB':Math.max(1,Math.round(b
 const safeUrl=u=>/^https:\/\//i.test(u||'')?u:'';
 function renderUgDocs(){
   const d=$('#ugDocs'); if(!d) return;
-  d.innerHTML=editDocs.map((x,i)=>`<div class="ugdoc">${safeUrl(x.url)?`<a href="${esc(safeUrl(x.url))}" target="_blank" rel="noopener" title="Open in OneDrive">${esc(x.name)}</a>`:`<span>${esc(x.name)}</span>`}<span class="sz">${esc(fmtSize(x.size||0))}</span><button type="button" class="btn danger" data-ugrm="docs" data-i="${i}">Remove</button></div>`).join('');
+  d.innerHTML=editDocs.map((x,i)=>`<div class="ugdoc">${docLink(x)}<span class="sz">${esc(fmtSize(x.size||0))}</span><button type="button" class="btn danger" data-ugrm="docs" data-i="${i}">Remove</button></div>`).join('');
 }
+let editUploaded=[], editDocsCommitted=false;
 async function addUgDocs(files){
   const busy=$('#ugDocBusy');
-  if(!msalAccount){toast('Sign in to OneDrive first - documents are stored there.');return;}
+  if(!sbOk()){toast('Sign in first - documents are stored in your Supabase storage.');return;}
   for(const f of files){
     if(f.size>MAX_DOC_MB*1048576){toast(f.name+' is over '+MAX_DOC_MB+' MB');continue;}
-    const id=uid(), name=f.name.replace(/[\\/:*?"<>|#%]/g,'_'), path=UG_DOC_FOLDER+id+' - '+name;
+    const rec={id:'d_'+Date.now().toString(36)+Math.random().toString(36).slice(2,8),name:f.name,size:f.size,type:f.type||'',sb:true};
     if(busy) busy.textContent='Uploading '+f.name+'...';
     try{
-      const it=await graphUploadFile(path,f);
-      editDocs.push({id,name:f.name,path,size:f.size,type:f.type||'',url:it.webUrl||''});
+      const up=await sb.storage.from(FILE_BUCKET).upload(docPath(rec),f,{contentType:f.type||'application/octet-stream',upsert:false});
+      if(up.error) throw up.error;
+      editDocs.push(rec); editUploaded.push(rec);
       renderUgDocs();
-    }catch(err){ if(err.reauth){setStatus('signedout');toast('Sign in again, then attach the document.');} else toast('Could not attach '+f.name+': '+(err.message||err)); }
+    }catch(err){ toast('Could not attach '+f.name+': '+sbFail(err)); }
   }
   if(busy) busy.textContent='';
 }
@@ -2032,7 +2522,7 @@ function ugReportHtml(r){
     +stat(r.timed?ugHm(Math.round(r.mins/r.timed)):'-','average per visit')+stat(r.convos.length,'conversations')+stat(r.vfl+' of '+r.convos.length,'VFLs completed')+`</div>`;
   h+='<h3>Visits</h3>';
   h+=r.visits.length?tbl(['Date','In','Out','Duration','Areas','Conversations','Documents','Notes'],r.visits.map(v=>{const m=ugMins(v);
-    const dl=(v.docs||[]).map(d=>safeUrl(d.url)?`<a href="${esc(safeUrl(d.url))}" target="_blank" rel="noopener">${esc(d.name)}</a>`:esc(d.name)).join('<br>')||'-';
+    const dl=(v.docs||[]).map(d=>docLink(d)).join('<br>')||'-';
     return[esc(ugDate(v.date)),esc(v.startTime||'-'),esc(v.endTime||'-'),m!==null?esc(ugHm(m)):'-',String((v.areas||[]).length),String((v.convos||[]).length),dl,esc(v.notes||'')];})):'<p class="none">No underground visits in this period.</p>';
   const al=Object.values(r.areas).sort((a,b)=>b.count-a.count||a.name.localeCompare(b.name));
   if(al.length) h+='<h3>Panels / areas visited</h3>'+tbl(['Panel / area','Visits','Notes'],al.map(a=>[esc(a.name),String(a.count),esc(a.notes.join('\n'))]));
@@ -2132,7 +2622,11 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='t'){goToDate(todayStr());render();}
 });
 document.addEventListener('visibilitychange',()=>{
-  if(document.visibilityState==='visible'){ if(msalAccount){syncFromOneDrive(); if(ONEDRIVE_ACTIONS_PATH) refreshActionsFromOneDrive(); refreshExerciseFromOneDrive(); if(ONEDRIVE_FEED_STATUS_PATH) refreshPhoneHealth();} refreshPhoneQueue(); }
+  if(document.visibilityState==='visible'){
+    if(sbOk()){syncFromDb(); refreshExerciseFromDb();}
+    if(msalApp&&msalAccount) getGraphToken().then(ok=>{if(ok) afterMsReady();});
+    refreshPhoneQueue();
+  }
 });
 
 /* ---------- start ---------- */
@@ -2157,13 +2651,17 @@ document.addEventListener('visibilitychange',()=>{
       clearStuckInteraction();
       const accts=msalApp.getAllAccounts();
       msalAccount=(rr&&rr.account)||accts[0]||null;
-      let ready=false;
-      if(msalAccount){ rememberHint(msalAccount); ready=!!(await getGraphToken()); if(!ready) ready=await autoReauth(); }
-      else if(readHint()) ready=await autoReauth();
-      else setStatus('local');
-      if(ready&&msalAccount){await syncFromOneDrive(); if(ONEDRIVE_ACTIONS_PATH) await refreshActionsFromOneDrive(); await refreshExerciseFromOneDrive(); if(ONEDRIVE_FEED_STATUS_PATH) refreshPhoneHealth();}
-    }catch(e){console.error(e);setStatus('local');}
-  }else setStatus('local');
+      if(msalAccount){ rememberHint(msalAccount); await getGraphToken(); }
+    }catch(e){console.error(e);}
+  }
+  $('#editor').addEventListener('close',()=>{ if(!editDocsCommitted&&editUploaded.length){removeStored(editUploaded);editUploaded=[];} });
+  if(startSupabase()){
+    try{
+      const g=await sb.auth.getSession();
+      if(g.data&&g.data.session){ await enterApp(g.data.session.user); }
+      else{ setStatus('signedout'); openSbDlg(); }
+    }catch(e){console.error(e);setStatus('error',sbFail(e));}
+  }
   renderPill();
 })();
 </script>
