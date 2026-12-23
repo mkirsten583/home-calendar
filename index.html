@@ -837,7 +837,7 @@ async function enterApp(u){
   sbUser=u;
   setStatus(dbRev>0?'saved':'saving');
   await syncFromDb();
-  refreshExerciseFromDb();
+  refreshExerciseFromDb(); pushVisitActions();
   if(msReady) afterMsReady();
   renderData();
 }
@@ -991,7 +991,7 @@ function addFamOp(op){
 }
 let familySyncChain=Promise.resolve();
 function queueFamilySync(fn){ familySyncChain=familySyncChain.then(fn).catch(e=>{console.error(e);toast('Could not update Family Calendar: '+(e.message||e));}); return familySyncChain; }
-const FAMILY_STRIP_FIELDS=['link','teamsLink','images','areas','convos','docs'];   // Family Calendar copies never carry notes, links or images/attachments
+const FAMILY_STRIP_FIELDS=['link','teamsLink','images','areas','convos','docs','actions'];   // Family Calendar copies never carry notes, links or images/attachments
 function familyIdFor(it,occDate){
   // A repeating item shares only the single day you were viewing when you ticked the box —
   // each occurrence you share gets its own id, rather than the whole series (and its repeat rule) being copied.
@@ -1631,6 +1631,7 @@ function describeRow(o,ds){
     const A=it.areas||[], C=it.convos||[];
     if(A.length) bits.push(esc('Areas: '+A.map(a=>a.name||'(unnamed)').join(', ')));
     if((it.docs||[]).length) bits.push(esc(plural(it.docs.length,'document')));
+    if((it.actions||[]).length) bits.push(esc(plural(it.actions.length,'action')));
     if(C.length) bits.push(esc(plural(C.length,'conversation')+', '+C.filter(c=>c.vfl).length+' VFL'+(C.some(c=>c.vfl&&c.vflNo)?' ('+C.filter(c=>c.vfl&&c.vflNo).map(c=>'#'+c.vflNo).join(', ')+')':'')));
   }
   else if(it.type==='work'){
@@ -2037,7 +2038,7 @@ function openEditor(type,id,date,seed){
    +(FAMILY_ENABLED?`<label class="f chkf wide"><input id="f_family" type="checkbox" ${it.family?'checked':''}><span>Also add to Family Calendar</span></label>`:'')
    +`</div><div class="err" id="edErr"></div></div>`
    +`<div class="dfoot">${ex?(canSkip?`<button class="btn danger" data-act="skip">Remove ${esc(shortDate(date))} only</button><button class="btn danger" data-act="delete">Delete whole series</button>`:'<button class="btn danger" data-act="delete">Delete</button>'):''}<span class="sp"></span><button class="btn" data-act="cancel">Cancel</button><button class="btn primary" data-act="save">Save</button></div>`;
-  if(type==='ug'){editAreas=(ex&&ex.areas?ex.areas:[]).map(x=>({...x}));editConvos=(ex&&ex.convos?ex.convos:[]).map(x=>({...x}));editDocs=(ex&&ex.docs?ex.docs:[]).map(x=>({...x}));renderUgEditor();}
+  if(type==='ug'){editAreas=(ex&&ex.areas?ex.areas:[]).map(x=>({...x}));editConvos=(ex&&ex.convos?ex.convos:[]).map(x=>({...x}));editDocs=(ex&&ex.docs?ex.docs:[]).map(x=>({...x}));editActions=(ex&&ex.actions?ex.actions:[]).map(x=>({...x}));renderUgEditor();}
   syncRepeatUI(); syncSpecialUI(); syncMapLink(); renderEditImages(); d.showModal(); const first=$('#f_title'); if(first&&!ex) first.focus();
 }
 function ageParts(b,r){
@@ -2098,6 +2099,13 @@ function saveEditor(){
     if(A.length) it.areas=A; else delete it.areas;
     if(C.length) it.convos=C; else delete it.convos;
     if(editDocs.length) it.docs=editDocs.map(d=>({...d})); else delete it.docs;
+    const AC=editActions.filter(a=>a.title.trim()).map(a=>{
+      const o={id:a.id,title:a.title.trim(),due:a.due||'',priority:a.priority||'Medium'};
+      if(a.trackerId) o.trackerId=a.trackerId; if(a.closed) o.closed=true;
+      const old=ex&&(ex.actions||[]).find(x=>x.id===a.id);
+      o.dirty=!!(a.dirty||!a.trackerId||!old||old.title!==o.title||old.due!==o.due||old.priority!==o.priority);
+      return o;});
+    if(AC.length) it.actions=AC; else delete it.actions;
     if(!it.title) it.title='Underground visit';
   }
   const err=m=>{$('#edErr').textContent=m;return false;};
@@ -2127,6 +2135,7 @@ function saveEditor(){
   editDocsCommitted=true;
   if(ex&&ex.docs) removeStored(ex.docs.filter(o=>!editDocs.some(n=>n.id===o.id)));   // documents taken off this visit are removed from storage (backup copies are kept)
   d.close(); commit(); render(); toast('Saved');
+  if(type==='ug') pushVisitActions();
   if(FAMILY_ENABLED){
     const occDate=editDate||it.date||it.departDate||it.checkInDate||'';
     syncItemToFamilyCalendar(it,!it.family,occDate);
@@ -2460,7 +2469,7 @@ document.addEventListener('drop',e=>{
 });
 
 /* ---------- underground visits: editor lists and period report ---------- */
-let editAreas=[], editConvos=[], editDocs=[];
+let editAreas=[], editConvos=[], editDocs=[], editActions=[];
 const MAX_DOC_MB=50;
 function ugMins(it){
   if(!it.startTime||!it.endTime) return null;
@@ -2471,10 +2480,15 @@ const ugDate=ds=>shortDate(ds)+' '+parse(ds).y;
 function ugEditorHtml(){
   return `<div class="f wide"><span>Panels / areas visited</span><div id="ugAreas"></div><div><button type="button" class="btn" data-ugadd="areas">+ Add panel / area</button></div></div>`
    +`<div class="f wide"><span>Conversations</span><div id="ugConvos"></div><div><button type="button" class="btn" data-ugadd="convos">+ Add conversation</button></div></div>`
+   +`<div class="f wide"><span>Actions (logged in the Action Tracker)</span><div id="ugActions"></div><div><button type="button" class="btn" data-ugadd="actions">+ Add action</button></div></div>`
    +`<div class="f wide"><span>Documents</span><div id="ugDocs"></div><div><input type="file" id="ugDocPick" multiple hidden><button type="button" class="btn" data-ugadd="docs">+ Attach document</button> <span class="mut" id="ugDocBusy"></span></div></div>`;
 }
 const fmtSize=b=>b>=1048576?(b/1048576).toFixed(1)+' MB':Math.max(1,Math.round(b/1024))+' KB';
 const safeUrl=u=>/^https:\/\//i.test(u||'')?u:'';
+function renderUgActions(){
+  const d=$('#ugActions'); if(!d) return;
+  d.innerHTML=editActions.map((x,i)=>`<div class="ugcard"><input type="text" data-ug="actions" data-i="${i}" data-f="title" value="${esc(x.title)}" placeholder="What needs to be done" aria-label="Action"><div class="r2"><label class="mut">Due<input type="date" data-ug="actions" data-i="${i}" data-f="due" value="${esc(x.due||'')}"></label><label class="mut">Priority<select data-ug="actions" data-i="${i}" data-f="priority">${['Critical','High','Medium','Low'].map(p=>`<option ${p===(x.priority||'Medium')?'selected':''}>${p}</option>`).join('')}</select></label></div><div class="ft"><span class="mut">${x.closed?'Closed in the Action Tracker':x.trackerId&&!x.dirty?'Logged in the Action Tracker':'Will be logged in the Action Tracker when you save'}</span><button type="button" class="btn danger" data-ugrm="actions" data-i="${i}">Remove</button></div></div>`).join('');
+}
 function renderUgDocs(){
   const d=$('#ugDocs'); if(!d) return;
   d.innerHTML=editDocs.map((x,i)=>`<div class="ugdoc">${docLink(x)}<span class="sz">${esc(fmtSize(x.size||0))}</span><button type="button" class="btn danger" data-ugrm="docs" data-i="${i}">Remove</button></div>`).join('');
@@ -2497,16 +2511,16 @@ async function addUgDocs(files){
   if(busy) busy.textContent='';
 }
 function renderUgEditor(){
-  renderUgDocs();
+  renderUgDocs(); renderUgActions();
   const a=$('#ugAreas'), c=$('#ugConvos'); if(!a||!c) return;
   a.innerHTML=editAreas.map((x,i)=>`<div class="ugcard"><input type="text" data-ug="areas" data-i="${i}" data-f="name" value="${esc(x.name)}" placeholder="Panel / area (e.g. 5 South, MG12)" aria-label="Panel or area"><textarea data-ug="areas" data-i="${i}" data-f="notes" placeholder="Notes for this panel / area" aria-label="Notes">${esc(x.notes)}</textarea><div class="ft"><span></span><button type="button" class="btn danger" data-ugrm="areas" data-i="${i}">Remove</button></div></div>`).join('');
   c.innerHTML=editConvos.map((x,i)=>`<div class="ugcard"><div class="r2"><input type="text" data-ug="convos" data-i="${i}" data-f="who" value="${esc(x.who)}" placeholder="Who you spoke with" aria-label="Who you spoke with"><input type="text" data-ug="convos" data-i="${i}" data-f="location" value="${esc(x.location)}" placeholder="Location" aria-label="Location"></div><textarea data-ug="convos" data-i="${i}" data-f="notes" placeholder="What was discussed" aria-label="Conversation notes">${esc(x.notes)}</textarea><div class="ft"><label class="vfl"><input type="checkbox" data-ug="convos" data-i="${i}" data-f="vfl" ${x.vfl?'checked':''}>VFL completed</label>${x.vfl?`<input type="text" class="vflno" data-ug="convos" data-i="${i}" data-f="vflNo" value="${esc(x.vflNo||'')}" placeholder="VFL number" aria-label="VFL number">`:''}<button type="button" class="btn danger" data-ugrm="convos" data-i="${i}">Remove</button></div></div>`).join('');
 }
-function ugList(k){return k==='areas'?editAreas:k==='docs'?editDocs:editConvos;}
+function ugList(k){return k==='areas'?editAreas:k==='docs'?editDocs:k==='actions'?editActions:editConvos;}
 document.addEventListener('click',e=>{
   const add=e.target.closest&&e.target.closest('[data-ugadd]'), rm=e.target.closest&&e.target.closest('[data-ugrm]');
   if(add&&add.dataset.ugadd==='docs'){ const pk=$('#ugDocPick'); if(pk){pk.value='';pk.click();} }
-  else if(add){ if(add.dataset.ugadd==='areas') editAreas.push({id:uid(),name:'',notes:''}); else editConvos.push({id:uid(),who:'',location:'',notes:'',vfl:false}); renderUgEditor(); }
+  else if(add){ if(add.dataset.ugadd==='actions'){const vd=($('#f_date')&&$('#f_date').value)||todayStr(); editActions.push({id:uid(),title:'',due:fromDayNum(dayNum(vd)+7),priority:'Medium'});} else if(add.dataset.ugadd==='areas') editAreas.push({id:uid(),name:'',notes:''}); else editConvos.push({id:uid(),who:'',location:'',notes:'',vfl:false}); renderUgEditor(); }
   else if(rm){ ugList(rm.dataset.ugrm).splice(+rm.dataset.i,1); renderUgEditor(); }
 });
 document.addEventListener('change',e=>{ if(e.target&&e.target.id==='ugDocPick') addUgDocs([...e.target.files]); });
@@ -2516,6 +2530,57 @@ document.addEventListener('input',e=>{
   if(t.dataset.f==='vfl') renderUgEditor();
 });
 
+/* ---------- visit actions -> Action Tracker ----------
+   The Action Tracker keeps all its actions in one Supabase row (action_docs, key "main") guarded by a rev.
+   This adds, and later updates, the matching records there in the tracker's own format, with the same rev check, so the
+   tracker picks them up on its next sync. Removing an action from a visit never deletes it from the tracker. */
+let actionPushing=false, actionPushAgain=false;
+function newTrackerId(){return 'a_'+Date.now()+'_'+Math.random().toString(36).slice(2,7);}
+async function pushVisitActions(){
+  if(!sbOk()) return;
+  if(actionPushing){actionPushAgain=true;return;}
+  const visits=data.items.filter(i=>i&&i.type==='ug'&&(i.actions||[]).length);
+  if(!visits.length) return;
+  actionPushing=true;
+  try{
+    for(let attempt=0;attempt<4;attempt++){
+      const r=await sb.from('action_docs').select('data,rev').eq('key','main').maybeSingle();
+      if(r.error) throw r.error;
+      const rev=r.data?r.data.rev:0, doc=r.data&&r.data.data&&!Array.isArray(r.data.data)?r.data.data:{schema:'action-tracker/1',actions:Array.isArray(r.data&&r.data.data)?r.data.data:[]};
+      const list=(doc.actions||[]).map(x=>({...x}));
+      let wrote=false, mod=false; const changes=[];
+      for(const v of visits) for(const a of v.actions){
+        let i=a.trackerId?list.findIndex(x=>x.id===a.trackerId):-1;
+        if(i>-1){
+          const t=list[i]; const cl=t.status==='Closed'; if(!!a.closed!==cl){mod=true; if(cl) a.closed=true; else delete a.closed;}
+          if(a.dirty&&!cl){list[i]={...t,description:a.title,dueDate:a.due||'',priority:a.priority||'Medium',updatedAt:Date.now()};wrote=true;}
+          changes.push([a,t.id]);
+        }else if(a.dirty||!a.trackerId){
+          const id=a.trackerId&&!a.dirty?a.trackerId:newTrackerId();
+          const areas=(v.areas||[]).map(x=>x.name).filter(Boolean).join(', ');
+          list.push({id,description:a.title,source:'Underground visit',category:'Business',department:'',priority:a.priority||'Medium',dueDate:a.due||'',oneNoteLink:'',
+            notes:'Raised on the underground visit on '+ugDate(v.date)+(areas?' ('+areas+')':''),attachments:[],parentId:null,status:'Open',createdAt:Date.now(),dateRaised:todayStr(),closedDate:null,updatedAt:Date.now()});
+          changes.push([a,id]); wrote=true;
+        }
+      }
+      if(wrote){
+        const out={...doc,schema:doc.schema||'action-tracker/1',savedAt:new Date().toISOString(),actions:list};
+        let ok;
+        if(rev>0){const w=await sb.from('action_docs').update({data:out,rev:rev+1,updated_at:new Date().toISOString()}).eq('key','main').eq('rev',rev).select('rev'); if(w.error) throw w.error; ok=w.data&&w.data.length>0;}
+        else{const w=await sb.from('action_docs').insert({user_id:sbUser.id,key:'main',data:out,rev:1}).select('rev'); if(w.error){if(w.error.code==='23505') ok=false; else throw w.error;} else ok=true;}
+        if(!ok) continue;   // the tracker saved first: read it again and redo the changes on top
+      }
+      for(const [a,id] of changes){if(a.trackerId!==id||a.dirty){mod=true;a.trackerId=id;a.dirty=false;}}
+      if(mod){commit(); render();}
+      if(wrote) toast('Actions logged in the Action Tracker');
+      break;
+    }
+  }catch(e){
+    console.error(e);
+    const m=String((e&&e.message)||e);
+    toast(/relation .* does not exist|schema cache/i.test(m)?'The Action Tracker tables are missing. Open the Action Tracker once and run its setup first.':'Could not log the actions yet. They will be sent next time you open the calendar.');
+  }finally{actionPushing=false; if(actionPushAgain){actionPushAgain=false;pushVisitActions();}}
+}
 let ugRange={preset:'30',from:'',to:'',byPreset:true};
 function ugPresetRange(p){
   const t=todayStr(), p0=parse(t); let f=t,e=t;
@@ -2531,11 +2596,12 @@ function ugPresetRange(p){
 function ugBuild(from,to){
   if(from>to){const x=from;from=to;to=x;}
   const visits=data.items.filter(i=>i&&i.type==='ug'&&i.date&&i.date>=from&&i.date<=to).sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:(a.startTime||'')<(b.startTime||'')?-1:1);
-  const r={from,to,visits,mins:0,timed:0,convos:[],vfl:0,areas:{}};
+  const r={from,to,visits,mins:0,timed:0,convos:[],vfl:0,areas:{},actions:[]};
   for(const v of visits){
     const m=ugMins(v); if(m!==null){r.mins+=m;r.timed++;}
     for(const a of v.areas||[]){const n=a.name||'(unnamed)',k=n.toLowerCase(),o=r.areas[k]||(r.areas[k]={name:n,count:0,notes:[]});o.count++;if(a.notes)o.notes.push(ugDate(v.date)+': '+a.notes);}
     for(const c of v.convos||[]){r.convos.push({date:v.date,...c});if(c.vfl)r.vfl++;}
+    for(const a of v.actions||[]) r.actions.push({date:v.date,...a});
   }
   return r;
 }
@@ -2551,6 +2617,7 @@ function ugReportHtml(r){
     return[esc(ugDate(v.date)),esc(v.startTime||'-'),esc(v.endTime||'-'),m!==null?esc(ugHm(m)):'-',String((v.areas||[]).length),String((v.convos||[]).length),dl,esc(v.notes||'')];})):'<p class="none">No underground visits in this period.</p>';
   const al=Object.values(r.areas).sort((a,b)=>b.count-a.count||a.name.localeCompare(b.name));
   if(al.length) h+='<h3>Panels / areas visited</h3>'+tbl(['Panel / area','Visits','Notes'],al.map(a=>[esc(a.name),String(a.count),esc(a.notes.join('\n'))]));
+  if(r.actions.length) h+='<h3>Actions</h3>'+tbl(['Visit','Action','Due','Priority','Status'],r.actions.map(a=>[esc(ugDate(a.date)),esc(a.title),esc(a.due?ugDate(a.due):'-'),esc(a.priority||'-'),esc(a.closed?'Closed':a.trackerId&&!a.dirty?'Open (in Action Tracker)':'Not yet logged')]));
   if(r.convos.length) h+='<h3>Conversations</h3>'+tbl(['Date','With','Location','VFL','Notes'],r.convos.map(c=>[esc(ugDate(c.date)),esc(c.who||'(unnamed)'),esc(c.location||'-'),c.vfl?'<span class="yes">Completed'+(c.vflNo?' - VFL '+esc(c.vflNo):'')+'</span>':'<span class="no">Not completed</span>',esc(c.notes||'-')]));
   return h+'</div>';
 }
@@ -2561,6 +2628,7 @@ function ugReportText(r){
   if(r.visits.length){L.push('','Visits');r.visits.forEach(v=>{const m=ugMins(v);L.push('- '+ugDate(v.date)+': '+(v.startTime||'-')+' to '+(v.endTime||'-')+(m!==null?' ('+ugHm(m)+')':'')+(v.notes?' - '+v.notes:'')+((v.docs||[]).length?' [documents: '+v.docs.map(d=>d.name).join(', ')+']':''));});}
   const al=Object.values(r.areas).sort((a,b)=>b.count-a.count||a.name.localeCompare(b.name));
   if(al.length){L.push('','Panels / areas visited');al.forEach(a=>{L.push('- '+a.name+' ('+plural(a.count,'visit')+')');a.notes.forEach(n=>L.push('    '+n));});}
+  if(r.actions.length){L.push('','Actions');r.actions.forEach(a=>L.push('- '+ugDate(a.date)+': '+a.title+(a.due?' (due '+ugDate(a.due)+')':'')+' ['+(a.priority||'Medium')+(a.closed?', closed':'')+']'));}
   if(r.convos.length){L.push('','Conversations');r.convos.forEach(c=>L.push('- '+ugDate(c.date)+': '+(c.who||'(unnamed)')+(c.location?' @ '+c.location:'')+' [VFL '+(c.vfl?'completed'+(c.vflNo?' #'+c.vflNo:''):'not completed')+']'+(c.notes?': '+c.notes:'')));}
   return L.join('\n');
 }
@@ -2648,7 +2716,7 @@ document.addEventListener('keydown',e=>{
 });
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='visible'){
-    if(sbOk()){syncFromDb(); refreshExerciseFromDb();}
+    if(sbOk()){syncFromDb().then(pushVisitActions); refreshExerciseFromDb();}
     if(msalApp&&msalAccount) getGraphToken().then(ok=>{if(ok) afterMsReady();});
     refreshPhoneQueue();
   }
